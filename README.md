@@ -1,11 +1,11 @@
 <h1 align="center">Spark Scope</h1>
 
-<p align="center">A read-only monitoring dashboard and rack panel for NVIDIA DGX Spark-class machines<br>and the vLLM, SGLang, TensorFold, llama.cpp, Strata or oMLX server running on them.<br>Linux machines with an NVIDIA GPU and Apple Silicon Macs running oMLX work too.</p>
+<p align="center">A read-only monitoring dashboard and rack panel for NVIDIA DGX Spark-class machines<br>and the vLLM, SGLang, TensorFold, llama.cpp, bloomery, Strata, oMLX or Flare server running on them.<br>Linux machines with an NVIDIA GPU and Apple Silicon Macs running oMLX work too.</p>
 
 <p align="center">
   <a href="https://github.com/juliankang4/spark-scope/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/juliankang4/spark-scope"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/github/license/juliankang4/spark-scope"></a>
-  <img alt="Engines: vLLM, SGLang, TensorFold, llama.cpp, Strata and oMLX" src="https://img.shields.io/badge/engines-vLLM%20%7C%20SGLang%20%7C%20TensorFold%20%7C%20llama.cpp%20%7C%20Strata%20%7C%20oMLX-76b900">
+  <img alt="Engines: vLLM, SGLang, TensorFold, llama.cpp, bloomery, Strata, oMLX and Flare" src="https://img.shields.io/badge/engines-vLLM%20%7C%20SGLang%20%7C%20TensorFold%20%7C%20llama.cpp%20%7C%20bloomery%20%7C%20Strata%20%7C%20oMLX%20%7C%20Flare-76b900">
 </p>
 
 <p align="center"><b>English</b> · <a href="README.ko.md">한국어</a></p>
@@ -39,7 +39,7 @@ More in [Web page](docs/dashboard.md) and [Rack panel](docs/rack.md). The screen
 
 ## Changes in this fork
 
-This fork runs the Grove's dashboard on Sequoia. It follows upstream (merged up to 0.1.4 on 2026-10-21; several model
+This fork runs the Grove's dashboard on Sequoia. It follows upstream (merged up to 0.1.5 on 2026-12-30; several model
 servers, TensorFold and the single token ledger now come from upstream) and keeps a few changes on top:
 
 - **Idle is healthy.** A cluster with no model loaded reads green, "idle (no model loaded)", not as a fault, since the
@@ -73,7 +73,7 @@ README.md, sections "Installation" and "Applying it to your setup", and ask me b
 3. For each SSH node, check that `ssh -o BatchMode=yes <alias> true` runs without a prompt. If it
    does not, tell me which step of "Several nodes over SSH" is missing. Do not create keys, edit
    authorized_keys or accept host keys for me.
-4. Ask which inference server runs (vLLM, SGLang, TensorFold, llama.cpp, Strata, oMLX or none),
+4. Ask which inference server runs (vLLM, SGLang, TensorFold, llama.cpp, bloomery, Strata, oMLX, Flare or none),
    its URL, and whether it needs an API key. If it needs one, do not ask me for the key. Create
    ~/.config/spark-scope/engine.env with mode 600 and let me add the line
    SPARK_SCOPE_API_KEY=... myself (or the variables named by apiKeyEnv for several servers).
@@ -82,7 +82,7 @@ README.md, sections "Installation" and "Applying it to your setup", and ask me b
    lines, load engine.env with EnvironmentFile= if it exists, and keep SPARK_SCOPE_HOST=127.0.0.1
    unless I ask otherwise. Ask me before running any command that needs sudo. Without systemd
    (for example on macOS), give me the `npm start` command to run myself, with the key entered
-   as the README shows under "vLLM, SGLang, TensorFold, llama.cpp, Strata or oMLX".
+   as the README shows under "vLLM, SGLang, TensorFold, llama.cpp, bloomery, Strata, oMLX or Flare".
 6. Once it runs, check `curl -s http://127.0.0.1:8787/api/health` and the last lines of the
    log. Tell me the result and the address to open.
 
@@ -105,7 +105,7 @@ The manual steps follow.
   A version manager such as nvm works too. Some Node versions print an "SQLite is an experimental feature" warning on start; it is harmless.
 - On a Linux node: `bash`, `nvidia-smi` and the usual coreutils. DGX OS already has everything. `systemd`, `journalctl` and `docker` are used when present. Apple Silicon Macs need only the built-in macOS tools and no sudo. To run the dashboard on a Mac, install the macOS arm64 build of Node.js.
 - For remote nodes: an SSH client on the dashboard machine and key-based SSH access to each node.
-- Optionally an inference server with metrics: vLLM (on by default), SGLang (start it with `--enable-metrics`), TensorFold (always on), llama.cpp (start `llama-server` with `--metrics`), Strata (always on) or oMLX (status API, no metrics flag).
+- Optionally an inference server with metrics: vLLM (on by default), SGLang (start it with `--enable-metrics`), TensorFold (always on), llama.cpp (start `llama-server` with `--metrics`), bloomery (always on), Strata (always on), oMLX (status API, no metrics flag) or NVIDIA Flare (always on).
 
 ### Try it without a Spark
 
@@ -136,7 +136,7 @@ Open <http://127.0.0.1:8787/> on the Spark. To look at it from your laptop witho
 ssh -L 8787:127.0.0.1:8787 you@your-spark
 ```
 
-Use `SPARK_SCOPE_API_URL=http://127.0.0.1:30000` for SGLang's default port and `http://127.0.0.1:8080` for TensorFold, llama.cpp or Strata. If no inference server is running, the node card still works and the inference panels read `unknown` or `stopped`.
+Use `SPARK_SCOPE_API_URL=http://127.0.0.1:30000` for SGLang's default port and `http://127.0.0.1:8080` for TensorFold, llama.cpp, bloomery or Strata. If no inference server is running, the node card still works and the inference panels read `unknown` or `stopped`.
 
 ## Applying it to your setup
 
@@ -196,7 +196,7 @@ The dashboard can run on one of the Sparks (that node uses `"host": "local"`, th
 
 Optional permissions on the nodes: kernel error summaries need read access to the kernel journal (`journalctl -k`), which non-root accounts get through the `systemd-journal` or `adm` group. Without it the panel says "Kernel diagnostics unavailable". Container details need access to the Docker socket. Membership of the `docker` group is equivalent to root, so do not grant it just for this dashboard. Without it, container details are not shown.
 
-### vLLM, SGLang, TensorFold, llama.cpp, Strata or oMLX
+### vLLM, SGLang, TensorFold, llama.cpp, bloomery, Strata, oMLX or Flare
 
 Point `SPARK_SCOPE_API_URL` at the inference server. In multi-node serving, point it at the node that hosts the API. The engine is recognised from what the server answers, so there is nothing else to set.
 
@@ -206,8 +206,10 @@ Point `SPARK_SCOPE_API_URL` at the inference server. In multi-node serving, poin
 | SGLang | Start it with `--enable-metrics`. | Same as vLLM. |
 | TensorFold | Metrics are always on. | Builds after 1.0.4 export prompt cache counters for models that keep prompt states, which fill cache hit and cache read; 1.0.2 to 1.0.4 hide both. Prefill is a two-second rate. |
 | llama.cpp | Start `llama-server` with `--metrics`. Keep `/slots` on (the default) for live output speed. | No TTFT or completed-request count. Mean decode time replaces TPOT p95, and context use replaces KV cache. |
+| bloomery | Metrics are always on. | Same as llama.cpp. |
 | Strata | Metrics are always on. | Context use replaces KV cache. |
 | oMLX | No flag needed; it reads the status API. | No live output speed, TTFT, TPOT, KV cache, cache-read speed or speculative acceptance. Prefill and decode are averages over completed requests. |
+| Flare | Metrics are always on. | No prefill or cache-read speed, TTFT, TPOT or KV cache. If Flare was started with a serving key, the dashboard needs that key for the model name, and without a model name the token ledger records nothing. |
 | ds4 (`ds4-server`) | Metrics are always on; there is no `/health` route, so an answering `/metrics` counts as up. | No prefill speed, cache-read speed, waiting requests, TTFT, TPOT or KV cache. Cache hit is since start. |
 | No metrics (TabbyAPI) | Nothing to set. A server that answers `/health` and `/v1/models` but has no `/metrics` shows as up with its model name. | Every figure. |
 
@@ -285,7 +287,7 @@ The gear button opens the settings:
 - Node card: the four readings and their order, the bars, full or short labels, the levels that turn a reading orange.
 - Colors: a colour per node, from the palette or custom.
 - Units: °C or °F, GiB or GB, a 24- or 12-hour clock.
-- Dashboard: English or Korean, which panels to show, the chart range, the refresh interval, the design (Default, Console or Soft) and the theme.
+- Dashboard: English or Korean, which panels to show, the chart range, the refresh interval, the design (Default, Console, Soft, TUI Panel or TUI Classic) and the theme.
 - Rack panel: band motion and the kiosk URL with the current settings.
 
 They are kept per browser, and "Copy settings link" carries them to another one. Details: [Web page](docs/dashboard.md#settings).
@@ -294,7 +296,7 @@ The server itself is set with environment variables. The ones most setups need:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SPARK_SCOPE_API_URL` | `http://127.0.0.1:8000` | The inference server (vLLM and oMLX listen on 8000, SGLang on 30000, TensorFold, llama.cpp and Strata on 8080). |
+| `SPARK_SCOPE_API_URL` | `http://127.0.0.1:8000` | The inference server (vLLM, oMLX and Flare listen on 8000, SGLang on 30000, TensorFold, llama.cpp, bloomery and Strata on 8080). |
 | `SPARK_SCOPE_API_KEY` | none | Optional Bearer key for a single server, read only from the environment. |
 | `SPARK_SCOPE_HOST` | `127.0.0.1` | Listen address. `0.0.0.0` serves other machines; see [Security](#security). |
 | `SPARK_SCOPE_PORT` | `8787` | Listen port. |
@@ -326,4 +328,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request, [Developme
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The fonts in `public/fonts/` (Archivo and Bebas Neue) keep their own license, the SIL Open Font License 1.1, with its text next to them.
+MIT, see [LICENSE](LICENSE). The fonts in `public/fonts/` (Archivo, Bebas Neue, and Spark Scope Mono, a renamed subset of D2Coding) keep their own license, the SIL Open Font License 1.1, with its text next to them.

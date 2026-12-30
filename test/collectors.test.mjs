@@ -7,6 +7,7 @@ import {
   applyGpuMemoryFallback,
   buildRemoteScript,
   collectNode,
+  KernelJournal,
   collectorCommand,
   multiplexOptions,
   knownEngine,
@@ -250,6 +251,7 @@ test("engine names come only from metric prefixes and known process or image nam
   assert.equal(metricsEngine(parsePrometheus("vllm:num_requests_running 0\n")), "vLLM");
   assert.equal(metricsEngine(parsePrometheus("sglang:num_running_reqs 2\n")), "SGLang");
   assert.equal(metricsEngine(parsePrometheus("tensorfold:requests_running 1\n")), "TensorFold");
+  assert.equal(metricsEngine(parsePrometheus("flare_active_requests 0\n")), "Flare");
   assert.equal(metricsEngine(parsePrometheus("process_start_time_seconds 1\n")), null);
   assert.equal(knownEngine("sglang::scheduler_TP0"), "SGLang");
   assert.equal(knownEngine("lmsysorg/sglang:spark"), "SGLang");
@@ -258,6 +260,12 @@ test("engine names come only from metric prefixes and known process or image nam
   assert.equal(knownEngine("tensorfold"), "TensorFold");
   assert.equal(knownEngine("strata"), "Strata");
   assert.equal(knownEngine("omlx-server"), "oMLX");
+  assert.equal(knownEngine("bloomery-serve"), "bloomery");
+  assert.equal(knownEngine("llama-server"), "llama.cpp");
+  assert.equal(knownEngine("flare"), "Flare");
+  assert.equal(knownEngine("/usr/bin/flare run model.safetensors"), "Flare");
+  assert.equal(knownEngine("cloudflare/cloudflared:latest"), null);
+  assert.equal(knownEngine("python3 -m tensorrt_llm.serve /models/flare/checkpoint"), "TensorRT-LLM");
   assert.equal(parseInferenceProcess("42, python3, 100, S, omlx").engine, "oMLX");
   assert.equal(knownEngine("python3"), null);
   const { readEngineMetrics } = await import("../lib/engines/index.mjs");
@@ -427,7 +435,7 @@ const withFakeNvidiaSmi = (body, run) => withFakeCommand({ uname: "echo Linux", 
 
 // A fake journalctl, with a pass-through timeout so this also runs where coreutils' timeout is missing (macOS).
 async function withFakeJournal(body, run) {
-  return withFakeCommand({ uname: "echo Linux", journalctl: body, timeout: 'shift; exec "$@"' }, null, run);
+  return withFakeCommand({ uname: "echo Linux", date: 'echo "${SCOPE_TEST_NOW:-1790990100}"', journalctl: body, timeout: 'shift; exec "$@"' }, null, run);
 }
 
 test("Darwin collection uses macOS commands on any test host, with pressure and missing readings", async () => {
@@ -512,12 +520,156 @@ test("kernel errors from before a reboot are counted: the journal is read across
   assert.match(node.kernelEvents.lastMessage, /fallen off the bus/);
 });
 
+test("the newest kernel error is shown even when journal output is reversed", async () => {
+  const fixture = JSON.parse(readFileSync(new URL("./fixtures/kernel-journal.json", import.meta.url), "utf8"));
+  const reversed = [...fixture.initial].reverse();
+  const node = await withFakeJournal(`printf '%s\\n' ${reversed.map(line => `'${line}'`).join(" ")} '-- cursor: s=valid'`, () =>
+    collectNode({ host: "local", local: true }));
+  assert.deepEqual(node.kernelEvents, parseKernelEvents(fixture.initialSummary));
+});
+
 test("a journal that shows no kernel lines (no access, only the account's own journal) reads as unavailable, not as 0 errors", async () => {
   // journalctl -q without access opens only the user's journal: no matches (exit 1), and the check prints nothing.
   const node = await withFakeJournal('case "$*" in *-g*) exit 1 ;; *) exit 0 ;; esac', () =>
     collectNode({ id: "1", name: "this", host: "local", local: true }));
   assert.equal(node.kernelEvents.status, "unavailable");
   assert.equal(node.kernelEvents.available, false);
+});
+
+test("a kernel journal older than 24 hours stays available and starts incremental polling", async () => {
+  const fixture = JSON.parse(readFileSync(new URL("./fixtures/kernel-journal.json", import.meta.url), "utf8"));
+  const journal = new KernelJournal();
+  await withFakeJournal(`case "$*" in
+    *--after-cursor*) echo '-- cursor: s=quiet-next'; exit 1 ;;
+    *-g*) exit 1 ;;
+    *) printf '%s\\n' '${fixture.quiet}' '-- cursor: s=quiet' ;;
+  esac`, async () => {
+    const poll = () => collectNode({ host: "local", local: true }, { kernelJournal: journal });
+    assert.deepEqual((await poll()).kernelEvents, parseKernelEvents(fixture.quietSummary));
+    assert.equal(journal.cursor, "s=quiet");
+    assert.deepEqual((await poll()).kernelEvents, parseKernelEvents(fixture.quietSummary));
+    assert.equal(journal.cursor, "s=quiet-next");
+    assert.equal(journal.entries.length, 0);
+  });
+});
+
+test("kernel errors arriving during the full query are not counted twice", async () => {
+  const fixture = JSON.parse(readFileSync(new URL("./fixtures/kernel-journal.json", import.meta.url), "utf8"));
+  const journal = new KernelJournal();
+  await withFakeJournal(`case "$*" in
+    *--since*) printf '%s\\n' '${fixture.race}' ${[...fixture.initial].reverse().map(line => `'${line}'`).join(" ")} '-- cursor: s=oldest' ;;
+    *--after-cursor*) printf '%s\\n' '${fixture.race}' '${fixture.next}' '-- cursor: s=next' ;;
+    *--cursor*) while [ "$1" != "--cursor" ]; do shift; done; echo "-- cursor: $2" ;;
+    *) echo '-- cursor: s=tail' ;;
+  esac`, async () => {
+    const poll = () => collectNode({ host: "local", local: true }, { kernelJournal: journal });
+    assert.equal((await poll()).kernelEvents.total, 3);
+    const initialCursor = journal.cursor;
+    assert.deepEqual((await poll()).kernelEvents, parseKernelEvents(fixture.raceSummary));
+    assert.equal(initialCursor, "s=tail");
+    assert.equal(journal.entries.length, 4);
+    assert.equal(journal.cursor, "s=next");
+  });
+});
+
+test("invalid kernel cursors are discarded before the next poll", () => {
+  const journal = new KernelJournal();
+  for (const cursor of ["s=bad'\\ncommand", "s=" + "a".repeat(1024)]) {
+    journal.summary({ kernel_mode: "full", kernel: "ok", kernel_cursor: cursor });
+    assert.equal(journal.cursor, "");
+    assert.doesNotThrow(() => buildRemoteScript([], journal.cursor));
+    journal.summary({ kernel_mode: "full", kernel: "ok", kernel_cursor: "s=valid" });
+    assert.equal(journal.cursor, "s=valid");
+  }
+});
+
+test("kernel cursors preserve the old panel summary, advance without errors and recover after rotation", async () => {
+  const fixture = JSON.parse(readFileSync(new URL("./fixtures/kernel-journal.json", import.meta.url), "utf8"));
+  const journal = new KernelJournal();
+  const body = `case "$*" in
+    *--since*) printf '%s\\n' ${fixture.initial.map(line => `'${line}'`).join(" ")} '-- cursor: s=valid' ;;
+    *--cursor*)
+      case "$SCOPE_TEST_PHASE" in
+        rotated) echo '-- cursor: s=nearby' ;;
+        invalid) exit 2 ;;
+        *) printf '%s\\n' '-- cursor: s=valid' ;;
+      esac ;;
+    *--after-cursor*)
+      case "$SCOPE_TEST_PHASE" in
+        empty) echo '-- cursor: s=valid'; exit 1 ;;
+        timeout) echo '${fixture.next}'; echo '-- cursor: s=lost'; exit 124 ;;
+        *) echo '${fixture.next}'; echo '-- cursor: s=valid' ;;
+      esac ;;
+    *) printf '%s\\n' ${fixture.initial.map(line => `'${line}'`).join(" ")} '-- cursor: s=valid' ;;
+  esac`;
+  const savedPhase = process.env.SCOPE_TEST_PHASE;
+  const savedNow = process.env.SCOPE_TEST_NOW;
+  try {
+    await withFakeJournal(body, async () => {
+      const poll = () => collectNode({ host: "local", local: true }, { kernelJournal: journal });
+      process.env.SCOPE_TEST_PHASE = "initial";
+      assert.deepEqual((await poll()).kernelEvents, parseKernelEvents(fixture.initialSummary));
+      assert.equal(journal.cursor, "s=valid");
+      process.env.SCOPE_TEST_PHASE = "next";
+      assert.deepEqual((await poll()).kernelEvents, parseKernelEvents(fixture.nextSummary));
+      process.env.SCOPE_TEST_PHASE = "empty";
+      assert.deepEqual((await poll()).kernelEvents, parseKernelEvents(fixture.nextSummary));
+      process.env.SCOPE_TEST_PHASE = "timeout";
+      assert.equal((await poll()).kernelEvents.status, "timeout");
+      assert.equal(journal.cursor, "s=valid");
+      assert.equal(journal.entries.length, 3);
+      for (const phase of ["rotated", "invalid"]) {
+        process.env.SCOPE_TEST_PHASE = phase;
+        assert.deepEqual((await poll()).kernelEvents, parseKernelEvents(fixture.initialSummary));
+        assert.equal(journal.entries.length, 2);
+      }
+      process.env.SCOPE_TEST_PHASE = "empty";
+      process.env.SCOPE_TEST_NOW = String(fixture.now + 1);
+      assert.equal((await poll()).kernelEvents.total, 1);
+      process.env.SCOPE_TEST_NOW = String(fixture.now + 86401);
+      assert.equal((await poll()).kernelEvents.total, 0);
+      assert.equal(journal.entries.length, 0);
+    });
+  } finally {
+    if (savedPhase === undefined) delete process.env.SCOPE_TEST_PHASE; else process.env.SCOPE_TEST_PHASE = savedPhase;
+    if (savedNow === undefined) delete process.env.SCOPE_TEST_NOW; else process.env.SCOPE_TEST_NOW = savedNow;
+  }
+});
+
+test("kernel polls keep the newest 1000 errors and never treat cursor metadata as an error", async () => {
+  const journal = new KernelJournal();
+  await withFakeJournal(`case "$*" in
+    *--since*|*--after-cursor*) awk 'BEGIN {for (i=0; i<1005; i++) print "1790990000.000000 fixture kernel: NVRM: Xid " i; print "-- cursor: s=valid"}' ;;
+    *) echo '-- cursor: s=valid' ;;
+  esac`, async () => {
+    const poll = () => collectNode({ host: "local", local: true }, { kernelJournal: journal });
+    const first = (await poll()).kernelEvents;
+    assert.equal(first.total, 1000);
+    assert.equal(first.xid, 1000);
+    assert.equal(first.capped, true);
+    assert.equal(first.lastMessage, "NVRM: Xid 1004");
+    assert.deepEqual((await poll()).kernelEvents, first);
+    assert.equal(journal.entries.length, 1000);
+  });
+  assert.throws(() => buildRemoteScript([], "s=bad'\ncommand"), /invalid journal cursor/);
+  assert.match(buildRemoteScript(), /set -- --since '-24 hours' -n 1000 --reverse\n/);
+  assert.match(buildRemoteScript([], "s=valid"), /set -- --after-cursor "\$SCOPE_KERNEL_CURSOR"/);
+});
+
+test("an incremental kernel poll with no errors needs no extra presence query", async () => {
+  const journal = new KernelJournal();
+  journal.cursor = "s=valid";
+  const node = await withFakeJournal(`case "$*" in
+    *-g*) echo '-- cursor: s=valid'; exit 1 ;;
+    *--cursor*) echo '-- cursor: s=valid' ;;
+    *) exit 2 ;;
+  esac`, () => collectNode({ host: "local", local: true }, { kernelJournal: journal }));
+  assert.equal(node.kernelEvents.available, true);
+  assert.equal(node.kernelEvents.total, 0);
+  assert.equal(journal.cursor, "s=valid");
+  const interrupted = new KernelJournal();
+  interrupted.summary({ kernel_mode: "full", kernel_cursor: "s=incomplete", "kernel_event:0": "1790990000\t0\t1\tXid" });
+  assert.equal(interrupted.cursor, "");
 });
 
 test("a failed unit whose file is gone is not counted and does not leave the node degraded", async () => {
@@ -933,6 +1085,140 @@ test("llama.cpp b11193 reads slots only while requests run and keeps completed c
     assert.equal(reset.completedRequestsTotal, null);
     assert.equal(reset.meanDecodeSeconds, null);
     assert.equal(slotRequests(), 6, "only the six polls with running requests requested /slots");
+  });
+});
+
+// The slots are from a bloomery 0.3.1 run (trimmed, model renamed); /health follows 0.3.1's handler. No /metrics body
+// was kept from that run: the fixture's /metrics is 0.3.1's exposition filled with the counters that run's six requests
+// booked (from their timings), and the start time header is an example value.
+test("bloomery 0.3.1 is told from llama.cpp by its prompt cache counter and reads its object-shaped slots", async () => {
+  const fixture = JSON.parse(readFileSync(new URL("./fixtures/bloomery-0.3.1.json", import.meta.url), "utf8"));
+  assert.deepEqual(Object.keys(fixture), ["metrics", "metricsHeaders", "health", "models", "slots"]);
+  const llamacpp = JSON.parse(readFileSync(new URL("./fixtures/llamacpp-b11193.json", import.meta.url), "utf8"));
+  assert.equal(metricsEngine(parsePrometheus(fixture.metrics)), "bloomery");
+  assert.equal(metricsEngine(parsePrometheus(llamacpp.metrics)), "llama.cpp", "llama-server has no prompt cache time counter");
+  const { InferenceCollector } = await import("../lib/collectors.mjs");
+  await withFakeEngine(fixture.metrics, async (url, setMetrics, setHealth, setModels, setSlots, requested, setResponse) => {
+    const serve = (text, start = fixture.metricsHeaders["Process-Start-Time-Unix"]) => setResponse("/metrics", 200, text, { "content-type": "text/plain", "Process-Start-Time-Unix": start });
+    const slotRequests = () => requested.filter((path) => path === "/slots").length;
+    serve(fixture.metrics);
+    setHealth(fixture.health);
+    setModels(fixture.models.data);
+    setSlots(fixture.slots);
+    const collector = new InferenceCollector(url);
+    const idle = await collector.collect();
+    assert.equal(idle.ok, true);
+    assert.equal(idle.engine, "bloomery");
+    assert.equal(idle.modelName, "example-model");
+    assert.equal(idle.processStartedAt, new Date(1791763200 * 1000).toISOString());
+    assert.equal(idle.generationTokensTotal, 1344);
+    assert.equal(idle.promptComputeTokensTotal, 8225);
+    assert.equal(idle.promptCacheTokensTotal, 4109);
+    assert.equal(idle.promptTokensTotal, 12334);
+    assert.equal(idle.prefixCacheHitPercent, 4109 / 12334 * 100);
+    assert.equal(idle.metricKinds.prefixCacheHitPercent, "sinceStart");
+    assert.equal(idle.outputTokensPerSecond, 0);
+    assert.equal(slotRequests(), 0, "an idle poll does not request /slots");
+    assert.equal(idle.kvCachePercent, null, "slots that only hold a cached prompt are not context in use");
+    assert.equal(idle.reported.kvCachePercent, true);
+    assert.equal(idle.metricKinds.kvCachePercent, "context");
+    assert.equal(idle.reported.meanDecodeSeconds, true);
+    assert.equal(idle.reported.speculativeAcceptancePercent, false);
+    assert.equal(idle.reported.ttftP95RecentSeconds, false);
+
+    const busy = { ...fixture.slots[0], id_task: 18, task_id: 18, state: 1, is_processing: true, n_past: 65536, next_token: { ...fixture.slots[0].next_token, has_next_token: true, n_decoded: 20 } };
+    serve(fixture.metrics.replace("llamacpp:requests_processing 0", "llamacpp:requests_processing 1")
+      .replace("llamacpp:spec_decode_num_draft_tokens_total 0", "llamacpp:spec_decode_num_draft_tokens_total 40")
+      .replace("llamacpp:spec_decode_num_accepted_tokens_total 0", "llamacpp:spec_decode_num_accepted_tokens_total 30"));
+    setSlots([busy, fixture.slots[1]]);
+    collector.llamacppSlots.previous.at -= 1000;
+    const running = await collector.collect();
+    assert.equal(slotRequests(), 1);
+    assert.equal(running.runningRequests, 1);
+    assert.ok(running.outputTokensPerSecond > 0 && running.outputTokensPerSecond <= 20, `the first active sample counts from zero: ${running.outputTokensPerSecond}`);
+    assert.equal(running.kvCachePercent, 25, "n_past over n_ctx of the processing slot");
+    assert.equal(running.speculativeAcceptancePercent, 75);
+    setSlots([{ ...busy, next_token: { ...busy.next_token, n_decoded: 40 } }, fixture.slots[1]]);
+    collector.llamacppSlots.previous.at -= 1000;
+    const decoding = await collector.collect();
+    assert.ok(decoding.outputTokensPerSecond > 0 && decoding.outputTokensPerSecond <= 20, `${decoding.outputTokensPerSecond}`);
+
+    serve(fixture.metrics, "1791766800");
+    const restarted = await collector.collect();
+    assert.equal(restarted.processStartedAt, new Date(1791766800 * 1000).toISOString(), "a restart is a new run");
+    serve(fixture.metrics, "soon");
+    assert.equal((await collector.collect()).processStartedAt, null);
+    assert.equal(slotRequests(), 2);
+  });
+});
+
+// Not captured from a running server: no Flare install was available. The fixture reproduces the /metrics text of
+// NVIDIA/flare-local-inference ce7a4ba (Helios 0.1.0) in order and wording: helios/src/server/metrics.rs render()
+// (lines 493-945, metric() at 948) and input_metrics() (lines 8-38), then the HTTP gauges of
+// helios/src/server.rs metrics() (lines 411-470). /health is server.rs lines 401-410; the model card is a subset of
+// helios/src/server/models.rs lines 49-56.
+test("Flare reads its flare_ counters, hides what Helios does not export and polls only GET reads", async () => {
+  const fixture = JSON.parse(readFileSync(new URL("./fixtures/flare-v0.1.0.json", import.meta.url), "utf8"));
+  assert.deepEqual(Object.keys(fixture), ["metrics", "health", "models"]);
+  assert.equal(metricsEngine(parsePrometheus(fixture.metrics)), "Flare");
+  const { InferenceCollector } = await import("../lib/collectors.mjs");
+  await withFakeEngine(fixture.metrics, async (url, setMetrics, setHealth, setModels, _setSlots, requested, setResponse) => {
+    setHealth(fixture.health);
+    setModels(fixture.models.data);
+    const collector = new InferenceCollector(url);
+    const idle = await collector.collect();
+    assert.equal(idle.ok, true);
+    assert.equal(idle.engine, "Flare");
+    assert.equal(idle.modelName, "example-model");
+    assert.equal(idle.generationTokensTotal, 1536);
+    assert.equal(idle.promptComputeTokensTotal, 6144);
+    assert.equal(idle.promptCacheTokensTotal, 2048);
+    assert.equal(idle.promptTokensTotal, 8192);
+    assert.equal(idle.prefixCacheHitPercent, 25);
+    assert.equal(idle.metricKinds.prefixCacheHitPercent, "sinceStart");
+    assert.equal(idle.speculativeAcceptancePercent, 912 / 1200 * 100);
+    assert.equal(idle.runningRequests, 0);
+    assert.equal(idle.waitingRequests, 0);
+    assert.equal(idle.completedRequestsTotal, 3);
+    assert.equal(idle.processStartedAt, null, "whole-second uptime would move the ledger's run key every poll");
+    assert.equal(idle.outputTokensPerSecond, null, "one sample is not a rate");
+    for (const key of ["promptTokensPerSecond", "promptComputeTokensPerSecond", "promptCacheTokensPerSecond", "kvCachePercent", "ttftP95RecentSeconds", "tpotP95RecentSeconds"]) {
+      assert.equal(idle[key], null, key);
+      assert.equal(idle.reported[key], false, key);
+    }
+    assert.equal(idle.reported.meanDecodeSeconds, false);
+    for (const key of ["outputTokensPerSecond", "prefixCacheHitPercent", "speculativeAcceptancePercent", "requests", "completedRequestsTotal"]) assert.equal(idle.reported[key], true, key);
+    const active = fixture.metrics
+      .replace("flare_generated_tokens_total 1536", "flare_generated_tokens_total 1736")
+      .replace("flare_prefill_tokens_total 6144", "flare_prefill_tokens_total 7168")
+      .replace("flare_host_cache_reused_tokens_total 0", "flare_host_cache_reused_tokens_total 512")
+      .replace("flare_active_requests 0", "flare_active_requests 2")
+      .replace("flare_pending_requests 0", "flare_pending_requests 1");
+    setMetrics(active);
+    collector.previous.at -= 2000;
+    const serving = await collector.collect();
+    assert.ok(serving.outputTokensPerSecond > 90 && serving.outputTokensPerSecond <= 100, `${serving.outputTokensPerSecond}`);
+    assert.equal(serving.promptCacheTokensTotal, 2560, "host prefix-store reuse adds to GPU checkpoint reuse");
+    assert.equal(serving.promptTokensTotal, 7168 + 2560);
+    assert.equal(serving.prefixCacheHitPercent, 2560 / (7168 + 2560) * 100);
+    assert.equal(serving.runningRequests, 2);
+    assert.equal(serving.waitingRequests, 1);
+    assert.equal(serving.promptTokensPerSecond, null);
+    assert.equal(serving.kvCachePercent, null);
+    setMetrics(active.replace("flare_verification_draft_tokens_total 1200", "flare_verification_draft_tokens_total 0").replace("flare_accepted_draft_tokens_total 912", "flare_accepted_draft_tokens_total 0"));
+    const noDrafts = await collector.collect();
+    assert.equal(noDrafts.speculativeAcceptancePercent, null, "MTP off is not a 0% acceptance");
+    assert.equal(noDrafts.reported.speculativeAcceptancePercent, false);
+    setMetrics(fixture.metrics.replace("flare_generated_tokens_total 1536", "flare_generated_tokens_total 7"));
+    assert.equal((await collector.collect()).outputTokensPerSecond, null, "a restart that lowers the counters has no rate");
+    setMetrics(fixture.metrics);
+    setResponse("/v1/models", 401, { error: { message: "missing or invalid API key" } });
+    collector.models = [];
+    const keyed = await collector.collect();
+    assert.equal(keyed.ok, true, "/health and /metrics need no serving key");
+    assert.equal(keyed.modelName, null);
+    assert.equal(keyed.generationTokensTotal, 1536);
+    assert.deepEqual([...new Set(requested.filter((path) => !path.endsWith(" replied")))].sort(), ["/health", "/metrics", "/v1/models"]);
   });
 });
 
